@@ -83,7 +83,7 @@ let intel = bravoh_daw::parse_as("weird_name.backup", Daw::AbletonLive)?;
 | DAW version | ✅ | — | — | ✅ |
 | Tracks (name + type) | ✅ | ✅ | ✅ | ✅ |
 | Plugins (name + kind + count) | ✅ | ✅ | ✅ | ✅ |
-| Samples | ✅ | — | ✅ | ✅ |
+| Samples | ✅ | ✅ | ✅ | ✅ |
 | MIDI stats (notes, pitch range) | ✅ | — | — | ✅ |
 | Markers | ✅ | — | ✅ | ✅ |
 | Mixer summary (track counts, sidechain) | ✅ | ✅ | ✅ | ✅ |

@@ -1,15 +1,15 @@
 //! FL Studio .flp project file parser (v0.29.0).
 //!
 //! FLP files use a binary TLV (tag-length-value) event stream format.
-//! We extract BPM, time signature, channel count, channel names, and plugin names.
+//! We extract BPM, time signature, channel count, channel names, plugin names, and samples.
 //!
 //! Event ranges:
 //! - BYTE  (0..63):   1-byte value
 //! - WORD  (64..127):  2-byte LE u16 value
 //! - DWORD (128..191): 4-byte LE u32 value
-//! - TEXT  (192..255): variable-length (4-byte LE u32 length prefix + data)
+//! - TEXT/DATA (192..255): unsigned variable-length size followed by the payload
 
-use super::{ParsedIntelligence, PluginInfo, TrackInfo};
+use super::{ParsedIntelligence, PluginInfo, SampleInfo, TrackInfo};
 use std::path::Path;
 
 /// FLP event IDs.
@@ -18,6 +18,7 @@ const EVENT_TIME_SIG_DEN: u8 = 18; // BYTE: time signature denominator
 const EVENT_NEW_CHANNEL: u8 = 64; // WORD: new channel marker
 const EVENT_BPM: u8 = 156; // DWORD: BPM * 1000
 const EVENT_CHANNEL_NAME: u8 = 192; // TEXT: channel name (UTF-16LE in newer FLPs)
+const EVENT_SAMPLE_PATH: u8 = 196; // TEXT: sample file path
 const EVENT_PLUGIN_NAME: u8 = 201; // TEXT: plugin name (UTF-16LE)
 
 /// Max file size we'll attempt to parse (5 MB).
@@ -32,6 +33,23 @@ pub fn parse(path: &Path) -> Result<ParsedIntelligence, String> {
 
     let bytes = std::fs::read(path).map_err(|e| format!("Read: {}", e))?;
     parse_bytes(&bytes)
+}
+
+/// FLdt uses a base-128 size for text and data events, unlike the chunk size.
+fn event_size(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut size = 0u32;
+    for shift in (0..32).step_by(7) {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift == 28 && byte > 0x0f {
+            return None;
+        }
+        size |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(size as usize);
+        }
+    }
+    None
 }
 
 /// Try to decode a TEXT event payload as UTF-16LE, falling back to UTF-8/Latin-1.
@@ -151,16 +169,10 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ParsedIntelligence, String> {
                 }
             }
         } else {
-            // Variable-length event: 4-byte LE u32 length prefix, then data
-            if pos + 4 > bytes.len() {
+            let Some(length) = event_size(&bytes[..data_end], &mut pos) else {
                 break;
-            }
-            let length =
-                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                    as usize;
-            pos += 4;
-
-            if pos + length > bytes.len() {
+            };
+            if length > data_end - pos {
                 break;
             }
             let event_data = &bytes[pos..pos + length];
@@ -169,6 +181,18 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<ParsedIntelligence, String> {
                 let name = decode_text(event_data);
                 if !name.is_empty() {
                     channel_names.push(name);
+                }
+            } else if event_id == EVENT_SAMPLE_PATH && !event_data.is_empty() {
+                // Older projects store a single-byte, NUL-terminated path.
+                let path = match event_data.strip_suffix(&[0]) {
+                    Some(text) if !text.contains(&0) => String::from_utf8_lossy(text).into_owned(),
+                    _ => decode_text(event_data),
+                };
+                if let Some(name) = path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
+                    intel.samples.push(SampleInfo {
+                        name: name.to_string(),
+                        path: Some(path),
+                    });
                 }
             } else if event_id == EVENT_PLUGIN_NAME && !event_data.is_empty() {
                 let name = decode_text(event_data);
@@ -321,7 +345,7 @@ mod tests {
             .flat_map(|c| c.to_le_bytes())
             .collect();
         events.push(EVENT_CHANNEL_NAME);
-        events.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+        events.push(name_bytes.len() as u8);
         events.extend_from_slice(&name_bytes);
         let bytes = build_flp(&events);
 
@@ -342,7 +366,7 @@ mod tests {
                 .flat_map(|c| c.to_le_bytes())
                 .collect();
             events.push(EVENT_PLUGIN_NAME);
-            events.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+            events.push(name_bytes.len() as u8);
             events.extend_from_slice(&name_bytes);
         }
         let bytes = build_flp(&events);
@@ -367,7 +391,7 @@ mod tests {
         events.extend_from_slice(&999u32.to_le_bytes());
         // Variable-length event (ID 200, 3 bytes of data)
         events.push(200);
-        events.extend_from_slice(&3u32.to_le_bytes());
+        events.push(3);
         events.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
         // Finally: BPM event
         events.push(EVENT_BPM);
@@ -402,7 +426,7 @@ mod tests {
                 .flat_map(|c| c.to_le_bytes())
                 .collect();
             events.push(EVENT_CHANNEL_NAME);
-            events.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+            events.push(name_bytes.len() as u8);
             events.extend_from_slice(&name_bytes);
         }
         // Plugin
@@ -412,7 +436,7 @@ mod tests {
             .flat_map(|c| c.to_le_bytes())
             .collect();
         events.push(EVENT_PLUGIN_NAME);
-        events.extend_from_slice(&(plugin_bytes.len() as u32).to_le_bytes());
+        events.push(plugin_bytes.len() as u8);
         events.extend_from_slice(&plugin_bytes);
 
         let bytes = build_flp(&events);
@@ -440,10 +464,40 @@ mod tests {
     }
 
     #[test]
+    fn reads_sample_paths_and_keeps_following_events_aligned() {
+        // A 128-byte payload uses two length bytes (0x80, 0x01).
+        let path = format!(r"C:\{}\鼓.wav", "a".repeat(54));
+        let sample: Vec<_> = path
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(sample.len(), 128);
+        let mut events = vec![196, 0x80, 0x01];
+        events.extend(sample);
+        events.extend_from_slice(&[196, 0, EVENT_BPM]);
+        events.extend_from_slice(&125000u32.to_le_bytes());
+
+        let intel = parse_bytes(&build_flp(&events)).unwrap();
+        assert_eq!(intel.samples.len(), 1);
+        assert_eq!(intel.samples[0].name, "鼓.wav");
+        assert_eq!(intel.samples[0].path.as_deref(), Some(path.as_str()));
+        assert_eq!(intel.bpm, Some(125.0));
+    }
+
+    #[test]
+    fn reads_legacy_sample_path_without_opening_it() {
+        let mut events = vec![196, 14];
+        events.extend_from_slice(b"Drums/hat.wav\0");
+        let intel = parse_bytes(&build_flp(&events)).unwrap();
+        assert_eq!(intel.samples.len(), 1);
+        assert_eq!(intel.samples[0].name, "hat.wav");
+        assert_eq!(intel.samples[0].path.as_deref(), Some("Drums/hat.wav"));
+    }
+
+    #[test]
     fn parse_zero_length_text_event() {
-        let mut events = Vec::new();
-        events.push(192u8); // TEXT event
-        events.extend_from_slice(&0u32.to_le_bytes());
+        let events = vec![192u8, 0]; // TEXT event with an empty payload
         let bytes = build_flp(&events);
         assert!(parse_bytes(&bytes).is_ok());
     }
@@ -453,7 +507,7 @@ mod tests {
         // Claimed length far exceeds actual data
         let mut events = Vec::new();
         events.push(192u8);
-        events.extend_from_slice(&999999u32.to_le_bytes());
+        events.extend_from_slice(&[0xbf, 0x84, 0x3d]); // 999999
         events.extend_from_slice(b"hi");
         let bytes = build_flp(&events);
         assert!(parse_bytes(&bytes).is_ok()); // Graceful stop, not panic
